@@ -879,6 +879,20 @@
   white-space: nowrap;
 }
 
+/* Keep page controls together while allowing them to wrap in a narrow pane. */
+.recallmap-queue-pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--rm-space-2);
+  margin: var(--rm-space-3) 0;
+}
+.recallmap-page-range { margin-inline-end: auto; }
+.recallmap-queue-pages label { white-space: nowrap; }
+.recallmap-queue-pages input { width: 5.5em; }
+.recallmap-queue-pages :where(button, input) { min-height: 36px; }
+.recallmap-queue-pages input:focus-visible { outline: 2px solid var(--interactive-accent); }
+
 /* Note queue --------------------------------------------------------------- */
 
 .recallmap-queue-heading {

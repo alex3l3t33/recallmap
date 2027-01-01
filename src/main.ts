@@ -91,6 +91,7 @@ const DEFAULT_SETTINGS: RecallMapSettings = {
 };
 
 const PRECISE_SCAN_LIMIT = 600;
+const QUEUE_PAGE_SIZE = 40;
 
 const STATUS_CARDS: readonly StatusCardDefinition[] = [
   {
@@ -230,6 +231,7 @@ export default class RecallMapPlugin extends Plugin {
     file: TFile,
     complexityOverride: NoteComplexity | undefined,
   ): Promise<void> {
+    const previous = this.records[file.path];
     const record = this.getRecord(file);
     if (complexityOverride) {
       record.complexityOverride = complexityOverride;
@@ -238,7 +240,15 @@ export default class RecallMapPlugin extends Plugin {
     }
 
     this.records[file.path] = record;
-    await this.saveStore();
+    try {
+      await this.saveStore();
+    } catch (error) {
+      if (this.records[file.path] === record) {
+        if (previous) this.records[file.path] = previous;
+        else delete this.records[file.path];
+      }
+      throw error;
+    }
   }
 
   async recordReview(
@@ -284,6 +294,9 @@ class RecallMapView extends ItemView {
   private currentQueueIndex = 0;
   private sessionBudgetMinutes: number | null = null;
   private refreshSequence = 0;
+  private queuePage = 1;
+  private updateSessionEstimate?: () => void;
+  private returnPoint?: { scrollTop: number; selector: string; path?: string; rowIndex: number };
 
   constructor(leaf: WorkspaceLeaf, plugin: RecallMapPlugin) {
     super(leaf);
@@ -325,8 +338,10 @@ class RecallMapView extends ItemView {
         !notes.some((note) => this.matchesFilter(note, "needs-review"))
       ) {
         this.currentFilter = "learned";
+        this.queuePage = 1;
       }
       this.renderDashboard();
+      this.restoreDashboardFocus();
     } catch (error) {
       if (sequence !== this.refreshSequence) return;
       console.error("RecallMap could not map the vault.", error);
@@ -634,7 +649,7 @@ class RecallMapView extends ItemView {
       });
       appendIcon(action, "play");
       action.createSpan({ text: queue.length ? "Start recall session" : "Review one new note" });
-      action.addEventListener("click", () => this.beginReview(first, session));
+      action.addEventListener("click", () => this.beginReview(first, session, action));
       if (queue.length > 1 && sum(queue.map((note) => note.estimatedSeconds)) > 300) {
         const plan = card.createEl("button", {
           cls: "recallmap-button recallmap-button--secondary recallmap-plan-shortcut",
@@ -642,9 +657,8 @@ class RecallMapView extends ItemView {
           attr: { type: "button" },
         });
         plan.addEventListener("click", () => {
-          this.currentFilter = "needs-review";
           this.sessionBudgetMinutes ??= 5;
-          this.renderDashboard();
+          this.showQueue("needs-review");
           this.contentEl.querySelector<HTMLSelectElement>(".recallmap-session-plan select")?.focus();
         });
       }
@@ -672,8 +686,7 @@ class RecallMapView extends ItemView {
       text: "Browse all notes",
     });
     browse.addEventListener("click", () => {
-      this.currentFilter = "learned";
-      this.renderDashboard();
+      this.showQueue("learned");
       this.scrollQueueIntoView();
     });
   }
@@ -694,6 +707,7 @@ class RecallMapView extends ItemView {
       },
     });
     tile.dataset.tone = definition.tone;
+    tile.dataset.filter = definition.filter;
     if (this.currentFilter === definition.filter) tile.classList.add("is-selected");
 
     const top = tile.createDiv({ cls: "recallmap-status-tile__top" });
@@ -715,13 +729,27 @@ class RecallMapView extends ItemView {
     });
 
     tile.addEventListener("click", () => {
-      this.currentFilter = definition.filter;
-      this.renderDashboard();
+      this.showQueue(definition.filter);
       this.scrollQueueIntoView();
     });
   }
 
+  private showQueue(filter: DashboardFilter): void {
+    if (this.currentFilter !== filter) this.queuePage = 1;
+    this.currentFilter = filter;
+    const root = this.contentEl.querySelector<HTMLElement>(".recallmap-view");
+    if (!root) return;
+    root.querySelectorAll<HTMLElement>(".recallmap-status-tile").forEach((tile) => {
+      const selected = tile.dataset.filter === filter;
+      tile.classList.toggle("is-selected", selected);
+      tile.setAttribute("aria-pressed", String(selected));
+    });
+    root.querySelector(".recallmap-queue-section")?.remove();
+    this.renderQueue(root);
+  }
+
   private renderQueue(root: HTMLElement): void {
+    this.updateSessionEstimate = undefined;
     const filtered = this.notes.filter((note) =>
       this.matchesFilter(note, this.currentFilter),
     );
@@ -752,9 +780,52 @@ class RecallMapView extends ItemView {
     }
     this.renderSessionPlan(section, filtered);
 
+    const pages = Math.ceil(filtered.length / QUEUE_PAGE_SIZE);
+    this.queuePage = Math.min(this.queuePage, pages);
+    const pager = pages > 1 ? section.createEl("form", {
+      cls: "recallmap-queue-pages", attr: { "aria-label": "Queue pages" },
+    }) : undefined;
     const list = section.createDiv({ cls: "recallmap-note-list" });
     list.setAttribute("role", "list");
-    for (const note of filtered) this.renderNoteRow(list, note);
+    const renderRows = (): void => {
+      const start = (this.queuePage - 1) * QUEUE_PAGE_SIZE;
+      list.empty();
+      for (const note of filtered.slice(start, start + QUEUE_PAGE_SIZE)) this.renderNoteRow(list, note);
+    };
+    renderRows();
+    if (!pager) return;
+
+    const range = pager.createSpan({ cls: "recallmap-page-range", attr: { "aria-live": "polite", "aria-atomic": "true" } });
+    const previous = pager.createEl("button", { text: "Previous", attr: { type: "button", "aria-label": "Previous page" } });
+    const label = pager.createEl("label", { text: "Page " });
+    const page = label.createEl("input", { type: "number", attr: { min: "1", max: String(pages), step: "1", required: "", "aria-label": "Page number" } });
+    label.createSpan({ text: ` of ${pages}` });
+    pager.createEl("button", { text: "Go", attr: { type: "submit", "aria-label": "Go to page" } });
+    const next = pager.createEl("button", { text: "Next", attr: { type: "button", "aria-label": "Next page" } });
+    const updateControls = (): void => {
+      page.value = String(this.queuePage);
+      previous.disabled = this.queuePage === 1;
+      next.disabled = this.queuePage === pages;
+      const first = (this.queuePage - 1) * QUEUE_PAGE_SIZE + 1;
+      const last = Math.min(this.queuePage * QUEUE_PAGE_SIZE, filtered.length);
+      range.setText(`Notes ${first}–${last} of ${filtered.length}`);
+    };
+    const go = (requested: number): void => {
+      const focused = pager.ownerDocument.activeElement;
+      this.queuePage = requested;
+      renderRows();
+      updateControls();
+      if ((focused === previous && previous.disabled) || (focused === next && next.disabled)) {
+        page.focus({ preventScroll: true });
+      }
+    };
+    previous.addEventListener("click", () => go(this.queuePage - 1));
+    next.addEventListener("click", () => go(this.queuePage + 1));
+    pager.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (page.reportValidity()) go(page.valueAsNumber);
+    });
+    updateControls();
   }
 
   private renderSessionPlan(parent: HTMLElement, queue: NoteMetric[]): void {
@@ -803,12 +874,13 @@ class RecallMapView extends ItemView {
       start.setText(this.sessionBudgetMinutes === null ? "Review all" : "Start session");
       start.disabled = !countPlanned;
     };
+    this.updateSessionEstimate = update;
     budget.addEventListener("change", () => {
       this.sessionBudgetMinutes = budget.value === "all" ? null : Number(budget.value);
       update();
     });
     start.addEventListener("click", () => {
-      if (planned.length) this.beginReview(planned[0], planned);
+      if (planned.length) this.beginReview(planned[0], planned, start);
     });
     update();
   }
@@ -825,6 +897,7 @@ class RecallMapView extends ItemView {
     });
     const reviewed = note.record.lastReviewed > 0;
     row.dataset.tone = reviewed ? tone : "learned";
+    row.dataset.path = note.file.path;
 
     const main = row.createDiv({ cls: "recallmap-note-row__main" });
     const recall = main.createDiv({ cls: "recallmap-note-recall" });
@@ -901,7 +974,11 @@ class RecallMapView extends ItemView {
     select.addEventListener("change", () => {
       const nextValue = select.value;
       const override = nextValue === "default" ? undefined : (nextValue as NoteComplexity);
-      void this.updateNoteComplexity(note, override);
+      void this.updateNoteComplexity(note, override).catch((error: unknown) => {
+        console.error("RecallMap could not save the note complexity.", error);
+        select.value = note.record.complexityOverride ?? "default";
+        new Notice("Your complexity change could not be saved.");
+      });
     });
 
     const review = controls.createEl("button", {
@@ -910,7 +987,7 @@ class RecallMapView extends ItemView {
     });
     appendIcon(review, "brain");
     review.createSpan({ text: "Review" });
-    review.addEventListener("click", () => this.beginReview(note, [note]));
+    review.addEventListener("click", () => this.beginReview(note, [note], review));
   }
 
   private renderEmptyState(parent: HTMLElement): void {
@@ -934,8 +1011,7 @@ class RecallMapView extends ItemView {
       appendIcon(browse, "library");
       browse.createSpan({ text: "Browse all notes" });
       browse.addEventListener("click", () => {
-        this.currentFilter = "learned";
-        this.renderDashboard();
+        this.showQueue("learned");
         this.scrollQueueIntoView();
       });
     }
@@ -945,16 +1021,46 @@ class RecallMapView extends ItemView {
     note: NoteMetric,
     override: NoteComplexity | undefined,
   ): Promise<void> {
-    const previousScrollTop = this.contentEl.scrollTop;
     await this.plugin.setComplexity(note.file, override);
     note.record = this.plugin.getRecord(note.file);
-    note.complexity = override ?? this.plugin.settings.defaultComplexity;
+    note.complexity = note.record.complexityOverride ?? this.plugin.settings.defaultComplexity;
     this.recalculateNoteTime(note);
-    this.renderDashboard();
-    this.contentEl.scrollTop = previousScrollTop;
+    const row = this.contentEl.querySelector(`.recallmap-note-row[data-path="${CSS.escape(note.file.path)}"]`);
+    row?.querySelector(".recallmap-note-time strong")?.setText(formatCompactDuration(note.estimatedSeconds));
+    this.updateSessionEstimate?.();
+    const hero = this.contentEl.querySelector<HTMLElement>(".recallmap-hero-grid");
+    if (hero) {
+      hero.querySelector(".recallmap-mission-card")?.remove();
+      const due = this.notes.filter((item) => this.matchesFilter(item, "needs-review"));
+      this.renderMissionCard(hero, due, this.notes.find((item) => !item.record.lastReviewed));
+    }
   }
 
-  private beginReview(note: NoteMetric, queue: NoteMetric[]): void {
+  private restoreDashboardFocus(): void {
+    const point = this.returnPoint;
+    this.returnPoint = undefined;
+    if (!point) return;
+    let target: HTMLElement | null;
+    if (point.path) {
+      const rows = Array.from(this.contentEl.querySelectorAll<HTMLElement>(".recallmap-note-row"));
+      const row = rows.find((item) => item.dataset.path === point.path) ?? rows[Math.min(point.rowIndex, rows.length - 1)];
+      target = row?.querySelector<HTMLElement>(point.selector) ?? null;
+    } else {
+      target = this.contentEl.querySelector<HTMLElement>(point.selector);
+    }
+    target ??= this.contentEl.querySelector<HTMLElement>(".recallmap-status-tile.is-selected");
+    target?.focus({ preventScroll: true });
+    this.contentEl.scrollTop = point.scrollTop;
+  }
+
+  private beginReview(note: NoteMetric, queue: NoteMetric[], trigger: HTMLButtonElement): void {
+    const row = trigger.closest<HTMLElement>(".recallmap-note-row");
+    this.returnPoint = {
+      scrollTop: this.contentEl.scrollTop,
+      selector: row ? ".recallmap-button--review" : trigger.closest(".recallmap-session-plan") ? ".recallmap-session-plan button" : ".recallmap-mission-card button",
+      path: row?.dataset.path,
+      rowIndex: row?.parentElement ? Array.from(row.parentElement.children).indexOf(row) : 0,
+    };
     this.currentQueue = queue;
     this.currentQueueIndex = Math.max(0, queue.findIndex((item) => item.file.path === note.file.path));
     this.renderRecallStage(note);
@@ -972,7 +1078,9 @@ class RecallMapView extends ItemView {
 
     const heading = stage.createDiv({ cls: "recallmap-review-heading" });
     heading.createEl("p", { cls: "recallmap-eyebrow", text: "Recall before you reveal" });
-    heading.createEl("h2", { text: note.file.basename });
+    const title = heading.createEl("h2", { text: note.file.basename, attr: { tabindex: "-1" } });
+    this.contentEl.scrollTop = 0;
+    title.focus({ preventScroll: true });
     heading.createEl("p", {
       text: "Pause, reconstruct the key idea in your own words, then reveal the note to check yourself.",
     });
@@ -1185,6 +1293,7 @@ class RecallMapView extends ItemView {
   }
 
   private createRoot(additionalClass?: string): HTMLDivElement {
+    this.updateSessionEstimate = undefined;
     this.contentEl.empty();
     const classes = ["recallmap-view", additionalClass].filter(Boolean).join(" ");
     return this.contentEl.createDiv({ cls: classes });

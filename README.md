@@ -8,6 +8,10 @@ Review a note from its title before revealing what you wrote. Rate how much you 
 
 ![RecallMap showing the due queue, estimated time and Ko-fi link](docs/images/dashboard.png)
 
+## What’s new in 0.4.1
+
+Large review queues now display 40 notes per page. The session planner still uses the entire filtered queue, so you can start a full review from any page. [See the measured dashboard and note-selection times](docs/releases/0.4.1.md).
+
 ## What’s new in 0.4.0
 
 Choose a 5-, 10-, or 20-minute review, preview the notes that fit, and see each rating’s return interval before choosing it. New vaults start with one note to try. [Read the 0.4.0 release notes](docs/releases/0.4.0.md).
