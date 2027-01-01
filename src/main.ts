@@ -24,21 +24,22 @@ import {
   estimateReviewSeconds,
   formatCompactDuration,
   formatDuration,
+  formatReviewInterval,
   getRecallTone,
+  scheduledReviewAt,
   isVaultPathExcluded,
   matchesDashboardFilter,
   normalizeExcludedFolders,
+  previewReview,
   type ComplexityMultipliers,
   type DashboardFilter,
   type MemoryRecord,
   type NoteComplexity,
   type ReviewRating,
-  type ReviewResult,
 } from "./ui-model";
 
-import {
-  nextReviewTimestamp,
-} from "./model";
+import supportCoffeeUrl from "./assets/support-coffee.svg";
+import { planReviewSession } from "./session-plan";
 
 const VIEW_TYPE_RECALLMAP = "recallmap-dashboard";
 const KO_FI_URL = "https://ko-fi.com/alexandre42682";
@@ -101,7 +102,7 @@ const STATUS_CARDS: readonly StatusCardDefinition[] = [
   {
     filter: "forgotten",
     icon: "circle-alert",
-    hint: "Below 25% recall",
+    hint: "Below 12% estimated recall",
     tone: "forgotten",
   },
   {
@@ -243,40 +244,21 @@ export default class RecallMapPlugin extends Plugin {
   async recordReview(
     file: TFile,
     rating: ReviewRating,
-  ): Promise<{ record: MemoryRecord; result: ReviewResult }> {
-    const now = Date.now();
-    const existing = this.getRecord(file);
-
-    const baseRecord: MemoryRecord =
-      existing.firstLearnedAt || existing.lastReviewed > 0
-        ? existing
-        : {
-            ...existing,
-            firstLearnedAt: now,
-            lastReviewed: now,
-          };
-
-    const reviewed = applyReview(baseRecord, rating, now);
-
-    reviewed.record.firstLearnedAt =
-      reviewed.record.firstLearnedAt ?? now;
-
-    reviewed.record.nextReviewAt =
-      nextReviewTimestamp(
-        reviewed.record.stabilityDays,
-        Math.min(
-          0.99,
-          Math.max(
-            0.01,
-            this.settings.reviewThreshold / 100,
-          ),
-        ),
-        now,
-      );
-
-    this.records[file.path] = reviewed.record;
-    await this.saveStore();
-    return reviewed;
+  ): Promise<MemoryRecord & { nextReviewAt: number }> {
+    const previous = this.records[file.path];
+    const record = applyReview(this.getRecord(file), rating, this.settings.reviewThreshold);
+    this.records[file.path] = record;
+    try {
+      await this.saveStore();
+    } catch (error) {
+      // Preserve the last saved record if this write fails.
+      if (this.records[file.path] === record) {
+        if (previous) this.records[file.path] = previous;
+        else delete this.records[file.path];
+      }
+      throw error;
+    }
+    return record;
   }
 
   async saveStore(): Promise<void> {
@@ -300,6 +282,7 @@ class RecallMapView extends ItemView {
   private currentFilter: DashboardFilter = "needs-review";
   private currentQueue: NoteMetric[] = [];
   private currentQueueIndex = 0;
+  private sessionBudgetMinutes: number | null = null;
   private refreshSequence = 0;
 
   constructor(leaf: WorkspaceLeaf, plugin: RecallMapPlugin) {
@@ -406,7 +389,7 @@ class RecallMapView extends ItemView {
       record,
       complexity,
       recall:
-        record.firstLearnedAt || record.lastReviewed > 0
+        record.lastReviewed > 0
           ? calculateRecall(record.lastReviewed, record.stabilityDays)
           : 100,
       estimatedSeconds: estimateReviewSeconds(
@@ -474,24 +457,12 @@ class RecallMapView extends ItemView {
     const root = this.createRoot();
     this.renderHeader(root, "Memory dashboard");
 
-    const health = this.getMemoryHealth();
-    const needsReview = this.notes.filter((note) =>
-      this.matchesFilter(note, "needs-review"),
-    );
-    const totalReviewSeconds = sum(needsReview.map((note) => note.estimatedSeconds));
-    const projectedGain = this.notes.length
-      ? sum(needsReview.map((note) => 100 - note.recall)) / this.notes.length
-      : 0;
-
+    const reviewed = this.notes.filter((note) => note.record.lastReviewed > 0);
+    const due = reviewed.filter((note) => this.matchesFilter(note, "needs-review"));
+    const firstNew = this.notes.find((note) => !note.record.lastReviewed);
     const hero = root.createDiv({ cls: "recallmap-hero-grid" });
-    this.renderHealthCard(hero, health);
-    this.renderMissionCard(
-      hero,
-      needsReview,
-      totalReviewSeconds,
-      health,
-      projectedGain,
-    );
+    this.renderHealthCard(hero, reviewed);
+    this.renderMissionCard(hero, due, firstNew);
 
     const statusSection = root.createEl("section", {
       cls: "recallmap-section recallmap-status-section",
@@ -545,6 +516,15 @@ class RecallMapView extends ItemView {
     copy.createEl("h1", { text: "RecallMap" });
 
     if (!onBack) {
+      header.classList.add("recallmap-app-header--dashboard");
+      const support = header.createEl("a", {
+        cls: "recallmap-coffee-link",
+        href: KO_FI_URL,
+        attr: { target: "_blank", rel: "noopener noreferrer" },
+      });
+      support.createEl("img", { attr: { src: supportCoffeeUrl, alt: "", width: "34", height: "34" } });
+      support.createSpan({ text: "Buy me a coffee on Ko-fi" });
+
       const refresh = header.createEl("button", {
         cls: "recallmap-icon-button",
         attr: { type: "button", "aria-label": "Refresh memory map" },
@@ -556,44 +536,53 @@ class RecallMapView extends ItemView {
     }
   }
 
-  private renderHealthCard(parent: HTMLElement, health: number): void {
+  private renderHealthCard(parent: HTMLElement, reviewed: NoteMetric[]): void {
+    const health = reviewed.length
+      ? sum(reviewed.map((note) => note.recall)) / reviewed.length
+      : null;
     const card = parent.createEl("section", {
       cls: "recallmap-card recallmap-health-card",
       attr: {
-        "aria-label": `Overall memory health: ${Math.round(health)} percent`,
+        "aria-label": "Estimated recall for reviewed notes",
       },
     });
-    card.dataset.health = getHealthTone(health);
+    card.dataset.health = health === null ? "new" : getHealthTone(health);
 
     const glow = card.createDiv({ cls: "recallmap-health-card__glow" });
     glow.setAttribute("aria-hidden", "true");
 
     const body = card.createDiv({ cls: "recallmap-health-card__body" });
     const copy = body.createDiv({ cls: "recallmap-health-card__copy" });
-    copy.createEl("p", { cls: "recallmap-eyebrow", text: "Overall memory health" });
+    copy.createEl("p", {
+      cls: "recallmap-eyebrow",
+      text: health === null ? "Notes reviewed" : "Estimated recall",
+    });
     const scoreRow = copy.createDiv({ cls: "recallmap-health-card__score-row" });
-    scoreRow.createEl("strong", { text: `${Math.round(health)}%` });
+    scoreRow.createEl("strong", { text: health === null ? "0" : `${Math.round(health)}%` });
     scoreRow.createSpan({
       cls: "recallmap-pill recallmap-pill--health",
-      text: getHealthLabel(health),
+      text: health === null ? `of ${this.notes.length} notes` : getHealthLabel(health),
     });
     copy.createEl("p", {
       cls: "recallmap-health-card__description",
-      text: getHealthDescription(health, this.notes.length),
+      text: reviewed.length
+        ? `Based on ${reviewed.length} of ${this.notes.length} ${this.notes.length === 1 ? "note" : "notes"} with a recorded review.`
+        : this.notes.length ? "Rate your first note to see a recall estimate here." : "Your first review will appear here.",
     });
 
     const ring = body.createDiv({ cls: "recallmap-health-ring" });
-    ring.style.setProperty("--rm-progress", `${clamp(health, 0, 100) * 3.6}deg`);
+    ring.style.setProperty("--rm-progress", `${clamp(health ?? 0, 0, 100) * 3.6}deg`);
     const ringInner = ring.createDiv({ cls: "recallmap-health-ring__inner" });
     appendIcon(ringInner, "activity");
-    ringInner.createSpan({ text: "live" });
+    ring.setAttribute("aria-hidden", "true");
+    if (!reviewed.length) return;
 
     const breakdown = card.createDiv({ cls: "recallmap-health-breakdown" });
     breakdown.setAttribute("aria-label", "Memory state distribution");
     const toneCounts = ["forgotten", "weakening", "growing", "strong", "mastered"].map(
       (tone) => ({
         tone,
-        count: this.notes.filter(
+        count: reviewed.filter(
           (note) =>
             getRecallTone(
               note.recall,
@@ -604,10 +593,10 @@ class RecallMapView extends ItemView {
       }),
     );
 
-    for (const entry of toneCounts) {
+    for (const entry of toneCounts.filter((item) => item.count > 0)) {
       const segment = breakdown.createSpan();
       segment.dataset.tone = entry.tone;
-      segment.style.flexGrow = String(entry.count || 0.15);
+      segment.style.flexGrow = String(entry.count);
       segment.setAttribute("title", `${capitalize(entry.tone)}: ${entry.count}`);
     }
   }
@@ -615,57 +604,77 @@ class RecallMapView extends ItemView {
   private renderMissionCard(
     parent: HTMLElement,
     queue: NoteMetric[],
-    totalReviewSeconds: number,
-    health: number,
-    projectedGain: number,
+    firstNew?: NoteMetric,
   ): void {
     const card = parent.createEl("section", {
       cls: "recallmap-card recallmap-mission-card",
       attr: { "aria-labelledby": "recallmap-mission-title" },
     });
+    const first = queue[0] ?? firstNew;
     const top = card.createDiv({ cls: "recallmap-mission-card__top" });
     const title = top.createDiv();
-    title.createEl("p", { cls: "recallmap-eyebrow", text: "Today’s recall mission" });
+    title.createEl("p", { cls: "recallmap-eyebrow", text: "Today's review" });
     title.createEl("h2", {
-      text: queue.length ? "Protect what is fading" : "Your queue is clear",
+      text: queue.length ? "Review what’s due" : firstNew ? "Start with one note" : this.notes.length ? "You’re caught up" : "Add your first note",
       attr: { id: "recallmap-mission-title" },
     });
-    const badge = top.createSpan({
-      cls: "recallmap-live-badge",
-      text: queue.length ? `${queue.length} ready` : "On track",
-    });
-    badge.prepend(createIconElement(queue.length ? "sparkles" : "check"));
 
-    const metrics = card.createDiv({ cls: "recallmap-mission-metrics" });
-    renderMissionMetric(metrics, "clock-3", "Estimated session", formatDuration(totalReviewSeconds));
-    renderMissionMetric(
-      metrics,
-      "trending-up",
-      "Projected health",
-      `${Math.round(clamp(health + projectedGain, 0, 100))}%`,
-    );
-
-    card.createEl("p", {
-      cls: "recallmap-mission-card__description",
-      text: queue.length
-        ? `An explicit review can recover about ${Math.round(projectedGain)}% of vault-wide memory health.`
-        : "No note is currently below your review threshold. Keep capturing and connecting ideas.",
-    });
-
-    const action = card.createEl("button", {
-      cls: "recallmap-button recallmap-button--primary recallmap-button--wide",
-      attr: { type: "button" },
-    });
-    appendIcon(action, queue.length ? "play" : "library");
-    action.createSpan({ text: queue.length ? "Start recall session" : "Browse all notes" });
-    action.addEventListener("click", () => {
-      if (queue.length) {
-        this.beginReview(queue[0], queue);
-      } else {
-        this.currentFilter = "learned";
-        this.renderDashboard();
-        this.scrollQueueIntoView();
+    if (first) {
+      const session = queue.length ? queue : [first];
+      const metrics = card.createDiv({ cls: "recallmap-mission-metrics" });
+      renderMissionMetric(metrics, "layers", "Notes", String(session.length));
+      renderMissionMetric(metrics, "clock-3", "Est. time", formatDuration(sum(session.map((note) => note.estimatedSeconds))));
+      card.createEl("p", {
+        cls: "recallmap-mission-card__description",
+        text: `First up · ${first.file.basename}`,
+      });
+      const action = card.createEl("button", {
+        cls: "recallmap-button recallmap-button--primary recallmap-button--wide",
+        attr: { type: "button" },
+      });
+      appendIcon(action, "play");
+      action.createSpan({ text: queue.length ? "Start recall session" : "Review one new note" });
+      action.addEventListener("click", () => this.beginReview(first, session));
+      if (queue.length > 1 && sum(queue.map((note) => note.estimatedSeconds)) > 300) {
+        const plan = card.createEl("button", {
+          cls: "recallmap-button recallmap-button--secondary recallmap-plan-shortcut",
+          text: "Choose session length",
+          attr: { type: "button" },
+        });
+        plan.addEventListener("click", () => {
+          this.currentFilter = "needs-review";
+          this.sessionBudgetMinutes ??= 5;
+          this.renderDashboard();
+          this.contentEl.querySelector<HTMLSelectElement>(".recallmap-session-plan select")?.focus();
+        });
       }
+      return;
+    }
+
+    if (!this.notes.length) {
+      card.createEl("p", {
+        cls: "recallmap-mission-card__description",
+        text: "Create a Markdown note outside your excluded folders, then refresh this dashboard.",
+      });
+      return;
+    }
+
+    const dueAt = this.notes.reduce((earliest, note) =>
+      Math.min(earliest, scheduledReviewAt(note.record, this.plugin.settings.reviewThreshold)), Infinity);
+    const dateLine = card.createEl("p", {
+      cls: "recallmap-mission-card__description",
+      text: "Next scheduled review · ",
+    });
+    renderScheduleDate(dateLine, dueAt);
+    const browse = card.createEl("button", {
+      cls: "recallmap-button recallmap-button--secondary",
+      attr: { type: "button" },
+      text: "Browse all notes",
+    });
+    browse.addEventListener("click", () => {
+      this.currentFilter = "learned";
+      this.renderDashboard();
+      this.scrollQueueIntoView();
     });
   }
 
@@ -716,7 +725,6 @@ class RecallMapView extends ItemView {
     const filtered = this.notes.filter((note) =>
       this.matchesFilter(note, this.currentFilter),
     );
-    const totalSeconds = sum(filtered.map((note) => note.estimatedSeconds));
     const section = root.createEl("section", {
       cls: "recallmap-section recallmap-queue-section",
       attr: { "aria-labelledby": "recallmap-queue-title" },
@@ -738,31 +746,71 @@ class RecallMapView extends ItemView {
       text: getFilterDescription(this.currentFilter),
     });
 
-    const headingActions = heading.createDiv({ cls: "recallmap-queue-heading__actions" });
-    const time = headingActions.createDiv({ cls: "recallmap-queue-time" });
-    appendIcon(time, "clock-3");
-    const timeCopy = time.createDiv();
-    timeCopy.createSpan({ text: "Estimated" });
-    timeCopy.createEl("strong", { text: formatDuration(totalSeconds) });
-
-    if (filtered.length) {
-      const reviewAll = headingActions.createEl("button", {
-        cls: "recallmap-button recallmap-button--secondary",
-        attr: { type: "button" },
-      });
-      appendIcon(reviewAll, "play");
-      reviewAll.createSpan({ text: "Review all" });
-      reviewAll.addEventListener("click", () => this.beginReview(filtered[0], filtered));
-    }
-
     if (!filtered.length) {
       this.renderEmptyState(section);
       return;
     }
+    this.renderSessionPlan(section, filtered);
 
     const list = section.createDiv({ cls: "recallmap-note-list" });
     list.setAttribute("role", "list");
     for (const note of filtered) this.renderNoteRow(list, note);
+  }
+
+  private renderSessionPlan(parent: HTMLElement, queue: NoteMetric[]): void {
+    const panel = parent.createDiv({ cls: "recallmap-session-plan" });
+    const field = panel.createEl("label");
+    field.createSpan({ text: "Session length" });
+    const budget = field.createEl("select");
+    budget.createEl("option", { value: "all", text: "Full queue" });
+    for (const minutes of [5, 10, 20]) {
+      budget.createEl("option", { value: String(minutes), text: `${minutes} minutes` });
+    }
+    budget.value = this.sessionBudgetMinutes?.toString() ?? "all";
+
+    const preview = panel.createDiv({ cls: "recallmap-session-estimate", attr: { "aria-live": "polite", "aria-atomic": "true" } });
+    const count = preview.createEl("strong");
+    const detail = preview.createSpan();
+    const start = panel.createEl("button", {
+      cls: "recallmap-button recallmap-button--primary",
+      attr: { type: "button" },
+    });
+    const included = panel.createEl("details", { cls: "recallmap-plan-notes" });
+    included.createEl("summary", { text: "See session notes" });
+    const titles = included.createEl("ol");
+    let planned: NoteMetric[] = [];
+    const update = (): void => {
+      const seconds = this.sessionBudgetMinutes === null ? null : this.sessionBudgetMinutes * 60;
+      const plan = planReviewSession(queue, seconds);
+      planned = plan.notes;
+      const countPlanned = planned.length;
+      const remaining = queue.length - countPlanned;
+      if (countPlanned) {
+        const unit = countPlanned === 1 ? "note" : "notes";
+        count.setText(`${countPlanned} ${unit} · about ${formatDuration(plan.estimatedSeconds)}`);
+        const firstUp = `First up · ${planned[0].file.basename}`;
+        detail.setText(remaining ? `${remaining} left for later · ${firstUp}` : firstUp);
+      } else {
+        count.setText("No notes fit this time");
+        detail.setText("Choose a longer session or review one note below.");
+      }
+      included.hidden = !(seconds !== null && countPlanned > 1 && remaining > 0);
+      included.open = false;
+      titles.empty();
+      if (!included.hidden) {
+        for (const note of planned) titles.createEl("li", { text: note.file.basename, attr: { title: note.file.path } });
+      }
+      start.setText(this.sessionBudgetMinutes === null ? "Review all" : "Start session");
+      start.disabled = !countPlanned;
+    };
+    budget.addEventListener("change", () => {
+      this.sessionBudgetMinutes = budget.value === "all" ? null : Number(budget.value);
+      update();
+    });
+    start.addEventListener("click", () => {
+      if (planned.length) this.beginReview(planned[0], planned);
+    });
+    update();
   }
 
   private renderNoteRow(parent: HTMLElement, note: NoteMetric): void {
@@ -775,13 +823,14 @@ class RecallMapView extends ItemView {
       cls: "recallmap-note-row",
       attr: { role: "listitem" },
     });
-    row.dataset.tone = tone;
+    const reviewed = note.record.lastReviewed > 0;
+    row.dataset.tone = reviewed ? tone : "learned";
 
     const main = row.createDiv({ cls: "recallmap-note-row__main" });
     const recall = main.createDiv({ cls: "recallmap-note-recall" });
-    recall.style.setProperty("--rm-note-progress", `${clamp(note.recall, 0, 100) * 3.6}deg`);
-    recall.createEl("strong", { text: `${Math.round(note.recall)}%` });
-    recall.createSpan({ text: "recall" });
+    recall.style.setProperty("--rm-note-progress", `${(reviewed ? clamp(note.recall, 0, 100) : 0) * 3.6}deg`);
+    recall.createEl("strong", { text: reviewed ? `${Math.round(note.recall)}%` : "New" });
+    if (reviewed) recall.createSpan({ text: "recall" });
 
     const copy = main.createDiv({ cls: "recallmap-note-row__copy" });
     const title = copy.createEl("button", {
@@ -800,7 +849,7 @@ class RecallMapView extends ItemView {
       "file-text",
       `${note.wordCountIsEstimate ? "~" : ""}${note.wordCount.toLocaleString()} words`,
     );
-    renderMetaItem(meta, "history", `${formatDays(note.record.stabilityDays)} stability`);
+    if (reviewed) renderMetaItem(meta, "history", `${formatDays(note.record.stabilityDays)} stability`);
 
     if (note.record.lastReviewed > 0) {
       const reviewed = meta.createSpan({
@@ -815,14 +864,16 @@ class RecallMapView extends ItemView {
       });
     }
 
-    const progress = copy.createDiv({ cls: "recallmap-note-progress" });
-    progress.setAttribute("role", "progressbar");
-    progress.setAttribute("aria-label", `Estimated recall ${Math.round(note.recall)} percent`);
-    progress.setAttribute("aria-valuemin", "0");
-    progress.setAttribute("aria-valuemax", "100");
-    progress.setAttribute("aria-valuenow", String(Math.round(note.recall)));
-    const progressFill = progress.createSpan();
-    progressFill.style.width = `${clamp(note.recall, 0, 100)}%`;
+    if (reviewed) {
+      const progress = copy.createDiv({ cls: "recallmap-note-progress" });
+      progress.setAttribute("role", "progressbar");
+      progress.setAttribute("aria-label", `Estimated recall ${Math.round(note.recall)} percent`);
+      progress.setAttribute("aria-valuemin", "0");
+      progress.setAttribute("aria-valuemax", "100");
+      progress.setAttribute("aria-valuenow", String(Math.round(note.recall)));
+      const progressFill = progress.createSpan();
+      progressFill.style.width = `${clamp(note.recall, 0, 100)}%`;
+    }
 
     const controls = row.createDiv({ cls: "recallmap-note-row__controls" });
     const time = controls.createDiv({ cls: "recallmap-note-time" });
@@ -936,11 +987,11 @@ class RecallMapView extends ItemView {
     });
 
     const metrics = stage.createDiv({ cls: "recallmap-review-snapshot" });
-    renderSnapshotMetric(metrics, "activity", "Before review", `${Math.round(note.recall)}% recall`);
+    renderSnapshotMetric(metrics, "activity", "Before review", note.record.lastReviewed > 0 ? `${Math.round(note.recall)}% estimated` : "First review");
     renderSnapshotMetric(
       metrics,
       "shield",
-      "Current stability",
+      note.record.lastReviewed > 0 ? "Current stability" : "Starting stability",
       formatDays(note.record.stabilityDays),
     );
     renderSnapshotMetric(
@@ -985,7 +1036,7 @@ class RecallMapView extends ItemView {
       attr: { type: "button" },
     });
     open.createSpan({ text: "Open note" });
-    appendIcon(open, "arrow-up-right");
+    appendIcon(open.createSpan({ attr: { "aria-hidden": "true" } }), "arrow-up-right");
     open.addEventListener("click", () => {
       void this.app.workspace.getLeaf(false).openFile(note.file);
     });
@@ -1011,6 +1062,8 @@ class RecallMapView extends ItemView {
       text: "Choose the result that best reflects your memory before revealing the note.",
     });
     const ratings = ratingPanel.createDiv({ cls: "recallmap-rating-grid" });
+    const now = Date.now();
+    const record = this.plugin.getRecord(note.file);
     for (const definition of REVIEW_RATINGS) {
       const button = ratings.createEl("button", {
         cls: "recallmap-rating-button",
@@ -1022,24 +1075,29 @@ class RecallMapView extends ItemView {
       const copy = button.createSpan({ cls: "recallmap-rating-button__copy" });
       copy.createEl("strong", { text: definition.label });
       copy.createSpan({ text: definition.hint });
+      const preview = previewReview(record, definition.rating, this.plugin.settings.reviewThreshold, now);
+      button.createSpan({
+        cls: "recallmap-rating-interval",
+        text: formatReviewInterval(preview.nextReviewAt, now),
+      });
       button.addEventListener("click", () => {
-        void this.finishReview(note, definition.rating);
+        const choices = Array.from(ratings.querySelectorAll("button"));
+        for (const choice of choices) choice.disabled = true;
+        void this.plugin.recordReview(note.file, definition.rating).then((reviewed) => {
+          note.record = reviewed;
+          note.recall = 100;
+          if (stage.isConnected) this.renderReviewResult(note, definition.rating, reviewed.nextReviewAt);
+        }).catch((error: unknown) => {
+          console.error("RecallMap could not save the review.", error);
+          new Notice("Your review could not be saved. Try rating this note again.");
+          for (const choice of choices) choice.disabled = false;
+          button.focus();
+        });
       });
     }
   }
 
-  private async finishReview(note: NoteMetric, rating: ReviewRating): Promise<void> {
-    const reviewed = await this.plugin.recordReview(note.file, rating);
-    note.record = reviewed.record;
-    note.recall = 100;
-    this.renderReviewResult(note, reviewed.result, rating);
-  }
-
-  private renderReviewResult(
-    note: NoteMetric,
-    result: ReviewResult,
-    rating: ReviewRating,
-  ): void {
+  private renderReviewResult(note: NoteMetric, rating: ReviewRating, dueAt: number): void {
     const root = this.createRoot("recallmap-view--review");
     this.renderHeader(root, "Review complete", () => {
       void this.refresh(false);
@@ -1051,56 +1109,37 @@ class RecallMapView extends ItemView {
       attr: { "aria-live": "polite" },
     });
     resultCard.dataset.rating = rating;
-    const celebration = resultCard.createDiv({ cls: "recallmap-result-card__celebration" });
-    appendIcon(celebration, rating === "forgotten" ? "refresh-cw" : "sparkles");
+    const mark = resultCard.createDiv({ cls: "recallmap-result-card__celebration" });
+    appendIcon(mark, "calendar-check");
     resultCard.createEl("p", {
       cls: "recallmap-eyebrow",
-      text: rating === "forgotten" ? "Memory reset" : "Memory strengthened",
+      text: `Rated ${capitalize(rating)}`,
     });
-    resultCard.createEl("h2", { text: note.file.basename });
-    resultCard.createEl("p", {
-      cls: "recallmap-result-card__summary",
-      text:
-        rating === "forgotten"
-          ? "That honest rating is useful—the note is now scheduled from a shorter stability interval."
-          : `You rated this ${capitalize(rating)}. Recall is restored and the next decay window is longer.`,
+    const title = resultCard.createEl("h2", {
+      text: note.file.basename,
+      attr: { tabindex: "-1" },
     });
 
-    const metrics = resultCard.createDiv({ cls: "recallmap-result-metrics" });
-    renderResultMetric(
-      metrics,
-      "trending-up",
-      "Memory gained",
-      `+${Math.round(result.memoryGain)}%`,
-      `${Math.round(result.previousRecall)}% → 100% recall`,
-    );
-    renderResultMetric(
-      metrics,
-      "shield-check",
-      "Stability",
-      formatDays(result.newStabilityDays),
-      `${formatDays(result.previousStabilityDays)} before review`,
-    );
-    renderResultMetric(
-      metrics,
-      "calendar-clock",
-      "Next review window",
-      `~${formatDays(result.newStabilityDays)}`,
-      "At the current decay rate",
-    );
+    const schedule = resultCard.createDiv({ cls: "recallmap-review-receipt" });
+    schedule.createSpan({ text: "Next scheduled review" });
+    renderScheduleDate(schedule, dueAt);
+    const details = schedule.createEl("details");
+    details.createEl("summary", { text: "Why this date?" });
+    details.createEl("p", {
+      text: `Your rating sets this note’s stability to ${formatDays(note.record.stabilityDays)}. RecallMap schedules the next review when estimated recall falls to your ${this.plugin.settings.reviewThreshold}% threshold, with at least six hours between scheduled reviews.`,
+    });
+    title.focus({ preventScroll: true });
 
     const actions = resultCard.createDiv({ cls: "recallmap-result-actions" });
-    const dashboard = actions.createEl("button", {
-      cls: "recallmap-button recallmap-button--secondary",
-      attr: { type: "button" },
-    });
-    appendIcon(dashboard, "layout-dashboard");
-    dashboard.createSpan({ text: "Back to dashboard" });
-    dashboard.addEventListener("click", () => {
-      void this.refresh(false);
-    });
-
     const hasNext = this.currentQueueIndex + 1 < this.currentQueue.length;
+    if (hasNext) {
+      const dashboard = actions.createEl("button", {
+        cls: "recallmap-button recallmap-button--secondary",
+        attr: { type: "button" },
+        text: "Back to dashboard",
+      });
+      dashboard.addEventListener("click", () => { void this.refresh(false); });
+    }
     const next = actions.createEl("button", {
       cls: "recallmap-button recallmap-button--primary",
       attr: { type: "button" },
@@ -1131,15 +1170,10 @@ class RecallMapView extends ItemView {
 
   private matchesFilter(note: NoteMetric, filter: DashboardFilter): boolean {
     return matchesDashboardFilter(
-      { recall: note.recall, reviewCount: note.record.reviewCount },
+      { recall: note.recall, record: note.record },
       filter,
       this.plugin.settings.reviewThreshold,
     );
-  }
-
-  private getMemoryHealth(): number {
-    if (!this.notes.length) return 0;
-    return sum(this.notes.map((note) => note.recall)) / this.notes.length;
   }
 
   private scrollQueueIntoView(): void {
@@ -1741,21 +1775,6 @@ function renderSnapshotMetric(
   copy.createEl("strong", { text: value });
 }
 
-function renderResultMetric(
-  parent: HTMLElement,
-  iconName: string,
-  label: string,
-  value: string,
-  detail: string,
-): void {
-  const metric = parent.createDiv({ cls: "recallmap-result-metric" });
-  const icon = metric.createSpan({ cls: "recallmap-result-metric__icon" });
-  appendIcon(icon, iconName);
-  metric.createSpan({ text: label });
-  metric.createEl("strong", { text: value });
-  metric.createEl("small", { text: detail });
-}
-
 function sum(values: number[]): number {
   return values.reduce((total, value) => total + value, 0);
 }
@@ -1783,22 +1802,29 @@ function getHealthLabel(health: number): string {
   return "Thriving";
 }
 
-function getHealthDescription(health: number, noteCount: number): string {
-  if (!noteCount) return "Add notes to your vault to begin building a memory forecast.";
-  if (health < 40) return "Several ideas are fading. A short recall session can recover them.";
-  if (health < 65) return "Your knowledge base is active, with a few important gaps to reinforce.";
-  if (health < 85) return "Your vault is holding steady. Review the weakest notes to stay ahead.";
-  return "Your ideas are well reinforced. Keep the rhythm with focused, explicit reviews.";
+function renderScheduleDate(parent: HTMLElement, timestamp: number): void {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    parent.createEl("strong", { text: "Beyond the calendar range" });
+    return;
+  }
+  parent.createEl("time", {
+    text: date.toLocaleString([], {
+      weekday: "short", month: "short", day: "numeric", year: "numeric",
+      hour: "numeric", minute: "2-digit",
+    }),
+    attr: { datetime: date.toISOString() },
+  });
 }
 
 function getFilterDescription(filter: DashboardFilter): string {
   const descriptions: Record<DashboardFilter, string> = {
-    "needs-review": "Notes below your configured recall threshold, ordered by urgency.",
-    forgotten: "Critical notes with less than 25% estimated recall.",
+    "needs-review": "Scheduled notes due at your current threshold, ordered by estimated recall.",
+    forgotten: "Critical notes with less than 12% estimated recall.",
     weakening: "Knowledge that is fading but still recoverable with a timely review.",
     growing: "Recent or lightly reviewed notes that are still building stability.",
     strong: "Healthy notes with reliable recall and room to become mastered.",
-    mastered: "Highly stable notes reinforced by at least four explicit reviews.",
+    mastered: "Notes with at least 92% estimated recall and eight recorded reviews.",
     learned: "Every Markdown note tracked by RecallMap in this vault.",
   };
   return descriptions[filter];

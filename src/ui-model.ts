@@ -1,8 +1,10 @@
 import {
   DEFAULT_SETTINGS,
   recallProbability,
+  nextReviewTimestamp,
   stabilityAfterReview,
   type Complexity,
+  type ReviewEvent,
   type ReviewRating as AdaptiveReviewRating,
 } from "./model";
 
@@ -66,20 +68,7 @@ export interface MemoryRecord {
   nextReviewAt?: number;
   lapseCount?: number;
 
-  history?: Array<{
-    timestamp: number;
-    rating: AdaptiveReviewRating;
-    recallBeforeReview: number;
-    stabilityBefore: number;
-    stabilityAfter: number;
-  }>;
-}
-
-export interface ReviewResult {
-  previousRecall: number;
-  previousStabilityDays: number;
-  newStabilityDays: number;
-  memoryGain: number;
+  history?: ReviewEvent[];
 }
 
 export function clamp(
@@ -103,86 +92,52 @@ export function calculateRecall(
   );
 }
 
+export function previewReview(
+  record: MemoryRecord,
+  rating: ReviewRating,
+  threshold: number,
+  now = Date.now(),
+): { nextReviewAt: number; event: ReviewEvent } {
+  const recallBeforeReview = record.lastReviewed > 0
+    ? calculateRecall(record.lastReviewed, record.stabilityDays, now) / 100
+    : 1;
+  const adaptiveRating: AdaptiveReviewRating =
+    rating === "forgotten" ? "forgot" : rating === "difficult" ? "hard" : rating;
+  const stabilityAfter = stabilityAfterReview(
+    record.stabilityDays, recallBeforeReview, adaptiveRating,
+    record.complexityOverride ?? "normal", DEFAULT_SETTINGS,
+  );
+  return {
+    nextReviewAt: scheduledReviewAt({ lastReviewed: now, stabilityDays: stabilityAfter }, threshold),
+    event: { timestamp: now, rating: adaptiveRating, recallBeforeReview, stabilityBefore: record.stabilityDays, stabilityAfter },
+  };
+}
+
 export function applyReview(
   record: MemoryRecord,
   rating: ReviewRating,
+  threshold: number,
   now = Date.now(),
-): { record: MemoryRecord; result: ReviewResult } {
-  const previousRecall =
-    calculateRecall(
-      record.lastReviewed,
-      record.stabilityDays,
-      now,
-    );
-
-  const complexity =
-    record.complexityOverride ?? "normal";
-
-  const recallBeforeReview =
-    previousRecall / 100;
-
-  const adaptiveRating: AdaptiveReviewRating =
-    rating === "forgotten"
-      ? "forgot"
-      : rating === "difficult"
-        ? "hard"
-        : rating;
-
-  const newStabilityDays =
-    stabilityAfterReview(
-      record.stabilityDays,
-      recallBeforeReview,
-      adaptiveRating,
-      complexity,
-      DEFAULT_SETTINGS,
-    );
-
-  const history = [
-    ...(record.history ?? []),
-    {
-      timestamp: now,
-      rating: adaptiveRating,
-      recallBeforeReview,
-      stabilityBefore: record.stabilityDays,
-      stabilityAfter: newStabilityDays,
-    },
-  ];
-
+): MemoryRecord & { nextReviewAt: number } {
+  const { event, nextReviewAt } = previewReview(record, rating, threshold, now);
   return {
-    record: {
-      ...record,
-
-      firstLearnedAt:
-        record.firstLearnedAt ??
-        record.lastReviewed ??
-        now,
-
-      lastReviewed: now,
-
-      stabilityDays:
-        newStabilityDays,
-
-      reviewCount:
-        record.reviewCount + 1,
-
-      lapseCount:
-        (record.lapseCount ?? 0) +
-        (rating === "forgotten" ? 1 : 0),
-
-      history,
-    },
-
-    result: {
-      previousRecall,
-      previousStabilityDays:
-        record.stabilityDays,
-
-      newStabilityDays,
-
-      memoryGain:
-        Math.max(0, 100 - previousRecall),
-    },
+    ...record,
+    firstLearnedAt: record.firstLearnedAt ?? (record.lastReviewed || now),
+    lastReviewed: now,
+    nextReviewAt,
+    stabilityDays: event.stabilityAfter,
+    reviewCount: record.reviewCount + 1,
+    lapseCount: (record.lapseCount ?? 0) + (rating === "forgotten" ? 1 : 0),
+    history: [...(record.history ?? []), event],
   };
+}
+
+export function formatReviewInterval(nextReviewAt: number, now: number): string {
+  if (Number.isNaN(new Date(nextReviewAt).getTime())) return "Beyond the calendar range";
+  const days = (nextReviewAt - now) / DAY_IN_MS;
+  if (days < 2) return `Next in about ${Math.round(days * 24)} hours`;
+  const value = new Intl.NumberFormat(undefined, { maximumFractionDigits: days < 10 ? 1 : 0 }).format(days);
+  return `Next in about ${value} days`;
 }
 
 export function estimateReviewSeconds(
@@ -212,41 +167,24 @@ export function estimateReviewSeconds(
   );
 }
 
+export function scheduledReviewAt(
+  record: Pick<MemoryRecord, "lastReviewed" | "stabilityDays">,
+  reviewThreshold: number,
+): number {
+  return nextReviewTimestamp(record.stabilityDays, reviewThreshold / 100, record.lastReviewed);
+}
+
 export function matchesDashboardFilter(
-  snapshot: { recall: number; reviewCount: number },
+  snapshot: { recall: number; record: MemoryRecord },
   filter: DashboardFilter,
   reviewThreshold: number,
+  now = Date.now(),
 ): boolean {
-  const { recall, reviewCount } = snapshot;
-
-  switch (filter) {
-    case "learned":
-      return true;
-
-    case "needs-review":
-      return recall < reviewThreshold;
-
-    case "forgotten":
-      return recall < 12;
-
-    case "weakening":
-      return recall >= 12 && recall < reviewThreshold;
-
-    case "growing":
-      return (
-        recall >= reviewThreshold &&
-        (recall < 80 || reviewCount < 3)
-      );
-
-    case "strong":
-      return (
-        recall >= 80 &&
-        (recall < 92 || reviewCount < 8)
-      );
-
-    case "mastered":
-      return recall >= 92 && reviewCount >= 8;
-  }
+  if (filter === "learned") return true;
+  const { recall, record } = snapshot;
+  if (!record.lastReviewed) return false;
+  if (filter === "needs-review") return now >= scheduledReviewAt(record, reviewThreshold);
+  return getRecallTone(recall, record.reviewCount, reviewThreshold) === filter;
 }
 
 export function getRecallTone(

@@ -280,6 +280,57 @@
   margin-bottom: clamp(22px, 3vw, 34px);
 }
 
+.recallmap-app-header--dashboard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: var(--rm-space-5) var(--rm-space-3);
+}
+.recallmap-view .recallmap-coffee-link {
+  display: inline-flex;
+  min-height: 44px;
+  max-width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 14px 3px 7px;
+  border: 1px solid color-mix(in srgb, var(--color-orange, #c9773c) 44%, var(--rm-border));
+  border-radius: var(--rm-radius-pill);
+  background: color-mix(in srgb, var(--color-orange, #c9773c) 11%, var(--rm-surface-raised));
+  color: var(--rm-text);
+  font-size: 0.88rem;
+  font-weight: 650;
+  line-height: 1.3;
+  text-decoration: none;
+}
+.recallmap-view .recallmap-coffee-link img {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  object-fit: contain;
+}
+.recallmap-view .recallmap-coffee-link:hover {
+  background: color-mix(in srgb, var(--color-orange, #c9773c) 19%, var(--rm-surface-raised));
+  text-decoration: underline;
+}
+.recallmap-view .recallmap-coffee-link:focus-visible {
+  outline: 2px solid var(--rm-accent);
+  outline-offset: 3px;
+}
+@container (max-width: 550px) {
+  .recallmap-app-header--dashboard {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: var(--rm-space-3);
+  }
+  .recallmap-app-header--dashboard > .recallmap-icon-button {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .recallmap-coffee-link {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: start;
+  }
+}
+
 .recallmap-brand {
   display: flex;
   min-width: 0;
@@ -604,22 +655,17 @@
   flex-direction: column;
 }
 
-.recallmap-mission-metric span {
-  overflow: hidden;
+.recallmap-mission-metric > div > span {
   color: var(--rm-text-muted);
-  font-size: 0.64rem;
-  line-height: 1.2;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 0.72rem;
+  line-height: 1.25;
 }
 
 .recallmap-mission-metric strong {
-  overflow: hidden;
   margin-top: 2px;
+  overflow-wrap: anywhere;
   font-size: 0.86rem;
   font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .recallmap-view .recallmap-mission-card__description {
@@ -1017,7 +1063,7 @@
 
 .recallmap-note-row__title:hover {
   color: var(--rm-accent);
-  text-decoration-line: underline;
+  text-decoration: underline;
   text-underline-offset: 3px;
 }
 
@@ -1492,10 +1538,12 @@
 
 .recallmap-rating-button {
   --rm-rating: var(--rm-growing);
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  height: auto;
   min-width: 0;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   margin: 0;
   padding: 12px;
   border: 1px solid var(--rm-border);
@@ -1563,18 +1611,30 @@
 }
 
 .recallmap-rating-button__copy strong {
-  font-size: 0.75rem;
-  line-height: 1.2;
+  font-size: 0.88rem;
+  line-height: 1.3;
 }
-
 .recallmap-rating-button__copy > span {
-  overflow: hidden;
-  margin-top: 3px;
+  margin-top: 2px;
   color: var(--rm-text-muted);
-  font-size: 0.58rem;
-  line-height: 1.2;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 0.74rem;
+  line-height: 1.3;
+}
+.recallmap-rating-button__copy,
+.recallmap-rating-interval {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.recallmap-rating-interval {
+  grid-column: 1 / -1;
+  align-self: end;
+  width: 100%;
+  padding-top: 7px;
+  border-top: 1px solid var(--rm-border);
+  color: var(--rm-text);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
 }
 
 /* Review result ------------------------------------------------------------ */
@@ -1634,65 +1694,58 @@
   text-wrap: balance;
 }
 
-.recallmap-view .recallmap-result-card__summary {
-  max-width: 64ch;
-  margin: var(--rm-space-3) auto 0;
-  color: var(--rm-text-muted);
-  font-family: var(--rm-font-text);
-  font-size: 0.84rem;
-  line-height: 1.6;
+.recallmap-result-card h2,
+.recallmap-view .recallmap-mission-card__description {
+  overflow-wrap: anywhere;
 }
 
-.recallmap-result-metrics {
+.recallmap-review-receipt {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--rm-space-3);
-  margin-top: var(--rm-space-7);
-}
-
-.recallmap-result-metric {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  align-items: center;
-  padding: var(--rm-space-5);
+  gap: var(--rm-space-2);
+  width: min(100%, 34rem);
+  margin: var(--rm-space-6) auto 0;
+  padding: clamp(16px, 3vw, 24px);
   border: 1px solid var(--rm-border);
   border-radius: var(--rm-radius-lg);
-  background: color-mix(in srgb, var(--rm-bg-secondary) 56%, var(--rm-surface-raised));
-}
-
-.recallmap-result-metric__icon {
-  display: flex;
-  width: 34px;
-  height: 34px;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: var(--rm-space-3);
-  border-radius: 11px;
-  background: color-mix(in srgb, var(--rm-result) 11%, var(--rm-surface-raised));
-  color: var(--rm-result);
-}
-
-.recallmap-result-metric > span:not(.recallmap-result-metric__icon) {
+  background: var(--rm-bg-secondary);
   color: var(--rm-text-muted);
-  font-size: 0.65rem;
+  text-align: start;
 }
 
-.recallmap-result-metric strong {
-  margin-top: 4px;
+.recallmap-review-receipt > span {
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.recallmap-review-receipt time,
+.recallmap-review-receipt strong {
   color: var(--rm-text);
-  font-size: 1.1rem;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.025em;
+  font-size: clamp(1.1rem, 3vw, 1.55rem);
+  font-weight: 650;
+  line-height: 1.3;
 }
 
-.recallmap-result-metric small {
-  margin-top: 4px;
-  overflow: hidden;
-  color: var(--rm-text-faint);
-  font-size: 0.59rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.recallmap-review-receipt details {
+  margin-top: var(--rm-space-2);
+  border-top: 1px solid var(--rm-border);
+}
+
+.recallmap-review-receipt summary {
+  padding: var(--rm-space-3) 0;
+  color: var(--rm-text);
+  cursor: pointer;
+  font-size: 0.88rem;
+}
+
+.recallmap-review-receipt summary:focus-visible {
+  outline: 2px solid var(--rm-accent);
+  outline-offset: 2px;
+}
+
+.recallmap-view .recallmap-review-receipt p {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.55;
 }
 
 .recallmap-result-actions {
@@ -2284,8 +2337,7 @@
     padding: 22px 17px;
   }
 
-  .recallmap-review-snapshot,
-  .recallmap-result-metrics {
+  .recallmap-review-snapshot {
     grid-template-columns: 1fr;
   }
 
@@ -2383,8 +2435,12 @@
     width: 100%;
   }
 
-  .recallmap-rating-grid {
+  .recallmap-rating-button {
     grid-template-columns: 1fr;
+    align-content: space-between;
+  }
+  .recallmap-rating-button__icon {
+    display: none;
   }
 
   .recallmap-recall-prompt {
@@ -2447,12 +2503,12 @@
 /* Accessibility ------------------------------------------------------------ */
 
 @media (prefers-reduced-motion: reduce) {
-  .recallmap-view *,
-  .recallmap-settings * {
-    scroll-behavior: auto !important;
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
+  :is(.recallmap-content .recallmap-view, .recallmap-settings) *,
+  :is(.recallmap-content .recallmap-view, .recallmap-settings) *::before,
+  :is(.recallmap-content .recallmap-view, .recallmap-settings) *::after {
+    scroll-behavior: auto;
+    transition: none;
+    animation: none;
   }
 
   .recallmap-status-tile:hover,
@@ -2532,4 +2588,67 @@
   height: 12px;
   stroke-width: 2.2;
   color: #a78bfa;
+}
+
+/* Fit a review to the time available without changing the saved schedule. */
+.recallmap-session-plan {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rm-space-3) var(--rm-space-4);
+  padding: var(--rm-space-3) var(--rm-space-4);
+  margin: var(--rm-space-3) 0;
+  border: 1px solid var(--rm-border);
+  border-radius: var(--rm-radius-md);
+  background: var(--rm-bg-secondary);
+}
+.recallmap-session-plan label,
+.recallmap-session-estimate {
+  display: grid;
+  min-width: 0;
+  gap: var(--rm-space-1);
+}
+.recallmap-session-plan label > span,
+.recallmap-session-estimate > span {
+  color: var(--rm-text-muted);
+  font-size: 0.8rem;
+}
+.recallmap-session-plan select {
+  min-height: 36px;
+  max-width: 100%;
+}
+.recallmap-session-estimate {
+  flex: 1 1 13rem;
+  overflow-wrap: anywhere;
+}
+.recallmap-session-estimate > strong {
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+.recallmap-plan-shortcut {
+  margin-top: var(--rm-space-2);
+}
+@container (max-width: 470px) {
+  .recallmap-session-plan > button { width: 100%; }
+  .recallmap-session-plan select { min-height: 44px; }
+}
+
+.recallmap-plan-notes {
+  flex-basis: 100%;
+  color: var(--rm-text-muted);
+  font-size: 0.8rem;
+}
+.recallmap-plan-notes summary {
+  width: fit-content;
+  max-width: 100%;
+  cursor: pointer;
+}
+.recallmap-plan-notes summary:focus-visible {
+  outline: 2px solid var(--rm-accent);
+  outline-offset: 3px;
+}
+.recallmap-plan-notes ol {
+  margin-block: 0.6em 0;
+  padding-inline-start: 1.8em;
+  overflow-wrap: anywhere;
 }

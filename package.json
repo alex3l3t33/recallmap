@@ -1,19 +1,22 @@
 {
   "name": "recallmap",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "node esbuild.config.mjs production",
     "typecheck": "tsc --noEmit",
-    "test:model-build": "esbuild src/model.ts --bundle --platform=node --format=esm --outfile=tests/model.bundle.mjs",
-    "test": "npm run test:model-build && node --test tests/*.test.mjs"
+    "test:model-build": "esbuild src/model.ts src/ui-model.ts src/session-plan.ts --bundle --platform=node --format=esm --outdir=tests --out-extension:.js=.mjs --entry-names=[name].bundle",
+    "test": "npm run test:model-build && node --test tests/*.test.mjs",
+    "lint:css": "stylelint styles.css --max-warnings 0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "esbuild": "^0.25.0",
     "obsidian": "^1.14.4",
+    "stylelint": "16.26.1",
+    "stylelint-no-unsupported-browser-features": "8.1.2",
     "typescript": "^5.7.0"
   },
   "dependencies": {

@@ -1,5 +1,5 @@
 node_modules/
 main.js
-tests/model.bundle.mjs
+tests/*.bundle.mjs
 *.log
 .DS_Store
